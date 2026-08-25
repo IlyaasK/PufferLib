@@ -397,6 +397,9 @@ fi
 export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
 export CCACHE_BASEDIR="$(pwd)"
 export CCACHE_COMPILERCHECK=content
+# nvcc direct-mode manifests miss changes to headers pulled in via -DENV_HEADER,
+# serving stale env code. Preprocessor mode always hashes included content.
+export CCACHE_NODIRECT=1
 NVCC="ccache $CUDA_HOME/bin/nvcc"
 CC="${CC:-$(command -v ccache >/dev/null && echo 'ccache clang' || echo 'clang')}"
 ARCH=${NVCC_ARCH:-native}

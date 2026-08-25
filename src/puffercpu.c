@@ -774,6 +774,15 @@ int main(int argc, char** argv) {
 #endif
     assert(!weights || (need - file_floats <= 7 && file_floats <= need));
     int have_net = weights != NULL;
+    char loaded_path[4096] = {0};
+    time_t loaded_mtime = 0;
+    if (path != NULL) {
+        struct stat st;
+        if (stat(path, &st) == 0) {
+            loaded_mtime = st.st_mtime;
+        }
+        snprintf(loaded_path, sizeof(loaded_path), "%s", path);
+    }
     if (headless) {
         printf("CPU_META env=%s path=%s file_floats=%d need=%d untrained=%d hidden=%d layers=%d\n",
             env_name, path ? path : "-", file_floats, need, !have_net,
@@ -876,6 +885,43 @@ int main(int argc, char** argv) {
     while (headless
             ? (env.log.n < (float)eval_episodes)
             : !IsWindowReady() || !WindowShouldClose()) {
+#if !defined(PUF_NMMO3_NET) && !defined(PUF_ASTEROIDS_NET) && \
+        !defined(PUF_MINIMAL_NET) && !defined(PLATFORM_WEB)
+    // Watch training live: swap in newer checkpoints as the trainer saves.
+    int reload_tick = 0;
+#endif
+#if !defined(PUF_NMMO3_NET) && !defined(PUF_ASTEROIDS_NET) && \
+        !defined(PUF_MINIMAL_NET) && !defined(PLATFORM_WEB)
+        if (!headless && ++reload_tick >= 30) {
+            reload_tick = 0;
+            char new_path[4096];
+            const char* np = puf_model_path(env_name, cli_path, cli_latest,
+                new_path, sizeof(new_path));
+            struct stat st;
+            if (np != NULL && np[0] && stat(np, &st) == 0
+                    && (strcmp(np, loaded_path) != 0
+                        || st.st_mtime != loaded_mtime)) {
+                Weights* w2 = load_weights(np);
+                int file2 = w2 ? (w2->size - 7) : 0;
+                if (w2 != NULL && need - file2 <= 7 && file2 <= need) {
+                    if (net != NULL) {
+                        free_puffernet(net);
+                    }
+                    net = make_puffernet(w2, env.num_agents, OBS_SIZE,
+                        hidden_size, num_layers, act_sizes, num_actions);
+                    if (weights != NULL) {
+                        free(weights);
+                    }
+                    weights = w2;
+                    have_net = 1;
+                    snprintf(loaded_path, sizeof(loaded_path), "%s", np);
+                    loaded_mtime = st.st_mtime;
+                } else if (w2 != NULL) {
+                    free(w2);
+                }
+            }
+        }
+#endif
         int do_step = headless || (step_hold == 0);
         int ticks = 1;
         if (!headless && (int)PUF_STEPS_PER_SEC > 60) {

@@ -1048,6 +1048,11 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             Env* eptr = &vec->envs[env_start + e];
             for (int s = 0; s < eptr->num_agents; s++) {
                 int policy = e < frozen_start ? 0 : eptr->agents[s].policy;
+                // Single-agent envs leave policy 0; hand frozen envs out to
+                // opponent slots round-robin so every policy gets agents.
+                if (e >= frozen_start && policy == 0) {
+                    policy = 1 + (e - frozen_start) % (vec->num_policies - 1);
+                }
                 assert(policy >= 0 && policy < vec->num_policies);
                 counts[policy]++;
             }
@@ -1073,6 +1078,9 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             int tag = 0;
             for (int s = 0; s < eptr->num_agents; s++) {
                 int policy = e < frozen_start ? 0 : eptr->agents[s].policy;
+                if (e >= frozen_start && policy == 0) {
+                    policy = 1 + (e - frozen_start) % (vec->num_policies - 1);
+                }
                 if (policy > tag) {
                     tag = policy;
                 }

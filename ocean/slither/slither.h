@@ -1,0 +1,705 @@
+/* Slither: multi-snake growth arena. The trained snake (agent 0) eats pellets,
+ * grows, boosts, and tries to make bots crash into its body while avoiding
+ * theirs. Death is terminal and respawns the agent immediately; bots respawn
+ * on a timer so the world stays populated. Walls kill, like slither.io.
+ *
+ * Actions: ACT_SIZES {3, 2}
+ *   atn[0]: turn {straight, left, right} at TURN_RATE (0 = straight)
+ *   atn[1]: boost {off, on}, drains length and drops pellets
+ *   FOOD_OBS nearest pellets as rotated offsets /VISION
+ *   SNAKE_OBS nearest foreign body points as rotated offsets /VISION
+ *   own state: boosting, speed ratio, length fraction, 4 wall distances
+ */
+
+#include <math.h>
+#include <stdlib.h>
+#include "raylib.h"
+typedef float obs_t;
+#include "pufferenv.h"
+
+#define ACT_SIZES {3, 2}
+#define NUM_ATNS 2
+#define FOOD_OBS 6
+#define SNAKE_OBS 8
+#define OBS_SIZE (2 * FOOD_OBS + 2 * SNAKE_OBS + 7)
+
+#define MAX_BOTS 23
+#define MAX_SNAKES (MAX_BOTS + 1)
+#define MAX_FOOD 2048
+#define MAX_SEGMENTS 220
+#define BASE_SEGMENTS 10
+#define MIN_BOOST_SEGMENTS (BASE_SEGMENTS + 3)
+#define SEG_SPACING 6.0f
+#define PELLET_RADIUS 7.0f
+#define EAT_DIST 18.0f
+#define BASE_SPEED 3.2f
+#define BOOST_SPEED 6.4f
+#define TURN_RATE 0.22f
+#define VISION 600.0f
+#define EAT_REWARD 1.0f
+#define KILL_REWARD 8.0f
+#define DEATH_REWARD -1.0f
+
+const Color PUFF_RED = (Color){187, 0, 0, 255};
+const Color PUFF_CYAN = (Color){0, 187, 187, 255};
+const Color PUFF_WHITE = (Color){241, 241, 241, 255};
+const Color PUFF_BACKGROUND = (Color){6, 24, 24, 255};
+
+struct Log {
+    float perf;            // pellets eaten per episode
+    float score;           // length at death
+    float episode_return;
+    float episode_length;
+    float kills;
+    float n;
+};
+
+typedef struct Client Client;
+struct Client {
+    Camera2D camera;
+};
+
+typedef struct {
+    float x, y;
+    float heading;
+    int num_segments;
+    float grow;            // pending whole segments to append
+    float drain;           // pending boost shrinkage
+    bool alive;
+    bool boosting;
+    int respawn;
+    int pellets;           // eaten this life
+    int kills;             // kills this life
+    float seg_x[MAX_SEGMENTS];
+    float seg_y[MAX_SEGMENTS];
+    float wander;          // bot: heading offset target
+    int wander_ticks;
+} Snake;
+
+typedef struct {
+    float x, y;
+    float mass;            // 1 = ambient, 2 = death loot (drawn glowing)
+    bool active;
+} Pellet;
+
+struct Env {
+    Log log;
+    Client* client;
+    Agent agents[1];
+    Snake snakes[MAX_SNAKES];
+    Pellet food[MAX_FOOD];
+    int num_agents;
+    int num_bots;
+    int tag;
+    int boundary_reached;
+    int num_snakes;
+    int num_food;
+    float world;
+    int tick;
+    int life_ticks;
+    float life_return;
+    int reset_on_death;
+    unsigned int rng;
+};
+typedef Env Slither;
+
+static float rndf(Slither* env) {
+    return (float)rand_r(&env->rng) / ((float)RAND_MAX + 1.0f);
+}
+
+static float wrap_angle(float a) {
+    while (a > PI) a -= 2 * PI;
+    while (a < -PI) a += 2 * PI;
+    return a;
+}
+
+static float snake_radius(Snake* s) {
+    return 8.0f + fminf(8.0f, s->num_segments * 0.06f);
+}
+
+// Reachable arc length behind the head; bounds pairwise collision checks.
+static float snake_reach(Snake* s) {
+    return s->num_segments * SEG_SPACING + 64.0f;
+}
+
+static void place_pellet(Slither* env, Pellet* p) {
+    p->x = 32.0f + rndf(env) * (env->world - 64.0f);
+    p->y = 32.0f + rndf(env) * (env->world - 64.0f);
+    p->mass = 1.0f;
+    p->active = true;
+}
+
+// Spawn clear of other snakes' bodies so respawns are not instant deaths.
+static void spawn_snake(Slither* env, Snake* s) {
+    float x = 0, y = 0;
+    for (int t = 0; t < 16; t++) {
+        x = 128.0f + rndf(env) * (env->world - 256.0f);
+        y = 128.0f + rndf(env) * (env->world - 256.0f);
+        bool clear = true;
+        for (int i = 0; i < env->num_snakes && clear; i++) {
+            Snake* o = &env->snakes[i];
+            if (o == s || !o->alive) continue;
+            float reach = snake_reach(o);
+            float dx = o->x - x, dy = o->y - y;
+            if (dx * dx + dy * dy < (reach + 128.0f) * (reach + 128.0f)) {
+                clear = false;
+            }
+        }
+        if (clear) break;
+    }
+    s->x = x;
+    s->y = y;
+    s->heading = rndf(env) * 2 * PI;
+    // Food chain: bots spawn across sizes so hunts exist at every tier.
+    int len = BASE_SEGMENTS;
+    if (s != &env->snakes[0]) {
+        len = BASE_SEGMENTS + (int)(rndf(env) * 60.0f);
+    }
+    s->num_segments = len;
+    s->grow = 0.0f;
+    s->drain = 0.0f;
+    s->alive = true;
+    s->boosting = false;
+    s->pellets = 0;
+    s->kills = 0;
+    for (int i = 0; i < len; i++) {
+        s->seg_x[i] = x - cosf(s->heading) * i * SEG_SPACING;
+        s->seg_y[i] = y - sinf(s->heading) * i * SEG_SPACING;
+    }
+}
+
+static void init_world(Slither* env) {
+    env->num_snakes = 1 + env->num_bots;
+    for (int i = 0; i < env->num_snakes; i++) {
+        spawn_snake(env, &env->snakes[i]);
+        env->snakes[i].wander = 0.0f;
+        env->snakes[i].wander_ticks = 0;
+        env->snakes[i].respawn = 0;
+    }
+    for (int i = 0; i < MAX_FOOD; i++) {
+        env->food[i].active = false;
+    }
+    for (int i = 0; i < env->num_food; i++) {
+        place_pellet(env, &env->food[i]);
+    }
+}
+
+
+static void rotate_into_frame(Slither* env, Snake* s, float x, float y,
+        obs_t* obs) {
+    float dx = x - s->x, dy = y - s->y;
+    float c = cosf(s->heading), sn = sinf(s->heading);
+    obs[0] = (c * dx + sn * dy) / VISION;
+    obs[1] = (-sn * dx + c * dy) / VISION;
+}
+
+static void compute_observations(Slither* env) {
+    Snake* self = &env->snakes[0];
+    obs_t* obs = env->agents[0].observations;
+    int idx = 0;
+
+    float fd[FOOD_OBS][2];
+    float fd_dist[FOOD_OBS];
+    for (int k = 0; k < FOOD_OBS; k++) fd_dist[k] = 1e30f;
+    for (int i = 0; i < MAX_FOOD; i++) {
+        Pellet* p = &env->food[i];
+        if (!p->active) continue;
+        float d2 = (p->x - self->x) * (p->x - self->x)
+            + (p->y - self->y) * (p->y - self->y);
+        for (int k = 0; k < FOOD_OBS; k++) {
+            if (d2 < fd_dist[k]) {
+                for (int j = FOOD_OBS - 1; j > k; j--) {
+                    fd_dist[j] = fd_dist[j - 1];
+                    fd[j][0] = fd[j - 1][0];
+                    fd[j][1] = fd[j - 1][1];
+                }
+                fd_dist[k] = d2;
+                fd[k][0] = p->x;
+                fd[k][1] = p->y;
+                break;
+            }
+        }
+    }
+    for (int k = 0; k < FOOD_OBS; k++) {
+        if (fd_dist[k] == 1e30f) {
+            obs[idx++] = 0;
+            obs[idx++] = 0;
+        } else {
+            rotate_into_frame(env, self, fd[k][0], fd[k][1], &obs[idx]);
+            idx += 2;
+        }
+    }
+
+    // Foreign body points: heads included as their seg 0.
+    float sd[SNAKE_OBS][2];
+    float sd_dist[SNAKE_OBS];
+    for (int k = 0; k < SNAKE_OBS; k++) sd_dist[k] = 1e30f;
+    for (int i = 0; i < env->num_snakes; i++) {
+        Snake* o = &env->snakes[i];
+        if (o == self || !o->alive) continue;
+        float reach = snake_reach(o);
+        float hx = o->x - self->x, hy = o->y - self->y;
+        if (hx * hx + hy * hy > (reach + VISION) * (reach + VISION)) continue;
+        for (int j = 0; j < o->num_segments; j++) {
+            float px = o->seg_x[j], py = o->seg_y[j];
+            float d2 = (px - self->x) * (px - self->x)
+                + (py - self->y) * (py - self->y);
+            for (int k = 0; k < SNAKE_OBS; k++) {
+                if (d2 < sd_dist[k]) {
+                    for (int m = SNAKE_OBS - 1; m > k; m--) {
+                        sd_dist[m] = sd_dist[m - 1];
+                        sd[m][0] = sd[m - 1][0];
+                        sd[m][1] = sd[m - 1][1];
+                    }
+                    sd_dist[k] = d2;
+                    sd[k][0] = px;
+                    sd[k][1] = py;
+                    break;
+                }
+            }
+        }
+    }
+    for (int k = 0; k < SNAKE_OBS; k++) {
+        if (sd_dist[k] == 1e30f) {
+            obs[idx++] = 0;
+            obs[idx++] = 0;
+        } else {
+            rotate_into_frame(env, self, sd[k][0], sd[k][1], &obs[idx]);
+            idx += 2;
+        }
+    }
+
+    obs[idx++] = self->boosting ? 1.0f : 0.0f;
+    obs[idx++] = (self->boosting ? BOOST_SPEED : BASE_SPEED) / (BASE_SPEED * 2.0f);
+    obs[idx++] = (float)self->num_segments / MAX_SEGMENTS;
+    obs[idx++] = self->x / VISION;
+    obs[idx++] = (env->world - self->x) / VISION;
+    obs[idx++] = self->y / VISION;
+    obs[idx] = (env->world - self->y) / VISION;
+}
+void puf_reset(Slither* env) {
+    init_world(env);
+    env->life_ticks = 0;
+    env->life_return = 0.0f;
+    compute_observations(env);
+}
+
+// Steer toward desired heading at TURN_RATE; returns chosen turn in [-1, 1].
+static float steer(Snake* s, float desired) {
+    float diff = wrap_angle(desired - s->heading);
+    if (diff > TURN_RATE) diff = TURN_RATE;
+    if (diff < -TURN_RATE) diff = -TURN_RATE;
+    s->heading = wrap_angle(s->heading + diff);
+    return diff / TURN_RATE;
+}
+
+// Bots hunt smaller snakes by intercepting ahead of their head, flee bigger
+// snakes that turn toward them, and graze pellets otherwise. Wall and body
+// probes always override.
+static void bot_think(Slither* env, Snake* bot) {
+    Snake* prey = NULL;
+    Snake* threat = NULL;
+    float prey_d2 = 500.0f * 500.0f;
+    float threat_d2 = 260.0f * 260.0f;
+    float prey_lead_x = 0, prey_lead_y = 0;
+    float flee_x = 0, flee_y = 0;
+    for (int i = 0; i < env->num_snakes; i++) {
+        Snake* o = &env->snakes[i];
+        if (o == bot || !o->alive) continue;
+        float dx = o->x - bot->x, dy = o->y - bot->y;
+        float d2 = dx * dx + dy * dy;
+        if (o->num_segments < bot->num_segments && d2 < prey_d2) {
+            prey_d2 = d2;
+            prey = o;
+            float lead = 40.0f + sqrtf(d2) * 0.35f;
+            prey_lead_x = o->x + cosf(o->heading) * lead;
+            prey_lead_y = o->y + sinf(o->heading) * lead;
+        } else if (o->num_segments > bot->num_segments * 1.2f
+                && d2 < threat_d2) {
+            // Only fear it if its head is actually pointed our way.
+            float to_me = wrap_angle(atan2f(-dy, -dx) - o->heading);
+            if (fabsf(to_me) < PI * 0.4f) {
+                threat_d2 = d2;
+                threat = o;
+                flee_x = -dx;
+                flee_y = -dy;
+            }
+        }
+    }
+
+    float desired = bot->heading;
+    bool boost = false;
+    if (threat != NULL) {
+        desired = atan2f(flee_y, flee_x);
+        boost = bot->num_segments > MIN_BOOST_SEGMENTS + 4;
+    } else if (prey != NULL) {
+        desired = atan2f(prey_lead_y - bot->y, prey_lead_x - bot->x);
+        boost = prey_d2 < 420.0f * 420.0f
+            && bot->num_segments > MIN_BOOST_SEGMENTS + 4;
+    } else {
+        Pellet* target = NULL;
+        float best = 1e30f;
+        for (int i = 0; i < MAX_FOOD; i++) {
+            Pellet* p = &env->food[i];
+            if (!p->active) continue;
+            float dx = p->x - bot->x, dy = p->y - bot->y;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < best && d2 < 800.0f * 800.0f) {
+                best = d2;
+                target = p;
+            }
+        }
+        if (target != NULL) {
+            desired = atan2f(target->y - bot->y, target->x - bot->x);
+        } else {
+            bot->wander_ticks--;
+            if (bot->wander_ticks <= 0) {
+                bot->wander = (rndf(env) - 0.5f) * 2.0f;
+                bot->wander_ticks = 60 + (int)(rndf(env) * 180.0f);
+            }
+            desired = bot->heading + bot->wander * 0.4f;
+        }
+    }
+
+    float margin = 160.0f;
+    if (bot->x < margin || bot->y < margin
+            || bot->x > env->world - margin || bot->y > env->world - margin) {
+        desired = atan2f(env->world * 0.5f - bot->y,
+            env->world * 0.5f - bot->x);
+        boost = false;
+    }
+
+    // Probe ahead; any foreign body near it swerves the bot sideways.
+    float px = bot->x + cosf(desired) * 42.0f;
+    float py = bot->y + sinf(desired) * 42.0f;
+    for (int i = 0; i < env->num_snakes; i++) {
+        Snake* o = &env->snakes[i];
+        if (o == bot || !o->alive) continue;
+        for (int j = 0; j < o->num_segments; j += 2) {
+            float dx = o->seg_x[j] - px, dy = o->seg_y[j] - py;
+            if (dx * dx + dy * dy < 30.0f * 30.0f) {
+                float cross = cosf(bot->heading) * dy - sinf(bot->heading) * dx;
+                desired = bot->heading + (cross > 0 ? -PI * 0.5f : PI * 0.5f);
+                i = env->num_snakes;
+                break;
+            }
+        }
+    }
+    bot->boosting = boost && bot->num_segments > MIN_BOOST_SEGMENTS;
+    steer(bot, desired);
+}
+
+static void drop_pellet_at(Slither* env, float x, float y, float mass) {
+    for (int f = 0; f < MAX_FOOD; f++) {
+        Pellet* p = &env->food[f];
+        if (!p->active) {
+            p->x = x;
+            p->y = y;
+            p->mass = mass;
+            p->active = true;
+            return;
+        }
+    }
+}
+
+static void drop_body_pellets(Slither* env, Snake* s) {
+    // Every 2nd segment at double mass: ~100% of the body returns as
+    // glowing loot, the visible payoff that makes hunting worthwhile.
+    for (int j = 0; j < s->num_segments; j += 2) {
+        drop_pellet_at(env, s->seg_x[j], s->seg_y[j], 2.0f);
+    }
+}
+
+// Append/drop tail segments from fractional growth and boost drain.
+static void update_length(Slither* env, Snake* s) {
+    while (s->grow >= 1.0f && s->num_segments < MAX_SEGMENTS) {
+        s->grow -= 1.0f;
+        int last = s->num_segments;
+        s->seg_x[last] = s->seg_x[last - 1];
+        s->seg_y[last] = s->seg_y[last - 1];
+        s->num_segments++;
+    }
+    if (s->grow >= 1.0f) s->grow = 1.0f; // capped snakes bank no extra mass
+    while (s->drain >= 1.0f && s->num_segments > MIN_BOOST_SEGMENTS) {
+        s->drain -= 1.0f;
+        s->num_segments--;
+        // Boost trails shed mass as pellets, slither-style.
+        drop_pellet_at(env, s->seg_x[s->num_segments],
+            s->seg_y[s->num_segments], 1.0f);
+    }
+    if (s->drain > 0.0f && s->num_segments <= MIN_BOOST_SEGMENTS) {
+        s->drain = 0.0f;
+        s->boosting = false;
+    }
+}
+
+static void move_snake(Slither* env, Snake* s) {
+    float speed = s->boosting ? BOOST_SPEED : BASE_SPEED;
+    s->x += cosf(s->heading) * speed;
+    s->y += sinf(s->heading) * speed;
+    s->seg_x[0] = s->x;
+    s->seg_y[0] = s->y;
+    // Distance constraint: each segment trails the previous one at fixed spacing.
+    for (int i = 1; i < s->num_segments; i++) {
+        float dx = s->seg_x[i] - s->seg_x[i - 1];
+        float dy = s->seg_y[i] - s->seg_y[i - 1];
+        float d = sqrtf(dx * dx + dy * dy);
+        if (d > SEG_SPACING) {
+            float k = (d - SEG_SPACING) / d;
+            s->seg_x[i] -= dx * k;
+            s->seg_y[i] -= dy * k;
+        }
+    }
+    if (s->boosting) {
+        s->drain += 1.0f / 24.0f;
+        update_length(env, s);
+    }
+}
+
+static void eat_pellets(Slither* env, Snake* s) {
+    for (int i = 0; i < MAX_FOOD; i++) {
+        Pellet* p = &env->food[i];
+        if (!p->active) continue;
+        float dx = p->x - s->x, dy = p->y - s->y;
+        if (dx * dx + dy * dy < EAT_DIST * EAT_DIST) {
+            p->active = false;
+            s->grow += p->mass;
+            s->pellets++;
+            update_length(env, s);
+            if (s == &env->snakes[0]) {
+                env->agents[0].rewards[0] += EAT_REWARD * p->mass;
+            }
+            place_pellet(env, p);
+        }
+    }
+}
+
+// Kill pass: mark first (simultaneous head-ons trade), resolve after.
+static void deaths(Slither* env) {
+    int dead[MAX_SNAKES] = {0};
+    int killer_of[MAX_SNAKES];
+    for (int i = 0; i < env->num_snakes; i++) {
+        killer_of[i] = -1;
+        Snake* s = &env->snakes[i];
+        if (!s->alive) continue;
+        float m = snake_radius(s);
+        if (s->x < m || s->y < m || s->x > env->world - m
+                || s->y > env->world - m) {
+            dead[i] = 1;
+        }
+    }
+    for (int i = 0; i < env->num_snakes; i++) {
+        Snake* a = &env->snakes[i];
+        if (!a->alive || dead[i]) continue;
+        for (int j = 0; j < env->num_snakes; j++) {
+            if (j == i) continue;
+            Snake* b = &env->snakes[j];
+            if (!b->alive) continue;
+            float hx = a->x - b->x, hy = a->y - b->y;
+            float reach_a = snake_reach(a), reach_b = snake_reach(b);
+            if (hx * hx + hy * hy > (reach_a + reach_b) * (reach_a + reach_b)) {
+                continue;
+            }
+            float hit = snake_radius(b) * snake_radius(b);
+            for (int k = 0; k < b->num_segments; k++) {
+                float dx = a->x - b->seg_x[k], dy = a->y - b->seg_y[k];
+                if (dx * dx + dy * dy < hit) {
+                    dead[i] = 1;
+                    killer_of[i] = j;
+                    break;
+                }
+            }
+            if (dead[i]) break;
+        }
+    }
+    for (int i = 0; i < env->num_snakes; i++) {
+        if (!dead[i]) continue;
+        Snake* s = &env->snakes[i];
+        s->alive = false;
+        drop_body_pellets(env, s);
+        int killer = killer_of[i];
+        if (killer >= 0) {
+            env->snakes[killer].kills++;
+        }
+        if (i == 0) {
+            Agent* a = &env->agents[0];
+            a->rewards[0] += DEATH_REWARD;
+            a->terminals[0] = 1.0f;
+            if (killer > 0) {
+                a->rewards[0] += KILL_REWARD; // traded: died but got the kill
+            }
+            env->log.perf += s->pellets;
+            env->log.score += s->num_segments;
+            env->log.episode_return += env->life_return + a->rewards[0];
+            env->log.episode_length += env->life_ticks;
+            env->log.kills += s->kills;
+            env->log.n += 1;
+            env->life_ticks = 0;
+            env->life_return = 0.0f;
+            if (env->reset_on_death) {
+                // Fresh world per episode: bots respawn, loot cleared.
+                init_world(env);
+            } else {
+                spawn_snake(env, s);
+            }
+        } else {
+            if (killer == 0) {
+                env->agents[0].rewards[0] += KILL_REWARD; // bot hit our body
+            }
+            s->respawn = 60;
+        }
+    }
+}
+
+void puf_step(Slither* env) {
+    env->agents[0].rewards[0] = 0.0f;
+    env->agents[0].terminals[0] = 0.0f;
+    env->tick++;
+    env->life_ticks++;
+
+    Snake* self = &env->snakes[0];
+    if (self->alive) {
+        float act = env->agents[0].actions[0];
+        float turn = act < 0.5f ? 0.0f
+            : (act < 1.5f ? -TURN_RATE : TURN_RATE);
+        self->heading = wrap_angle(self->heading + turn);
+        self->boosting = env->agents[0].actions[1] > 0.5f
+            && self->num_segments > MIN_BOOST_SEGMENTS;
+    }
+    for (int i = 1; i < env->num_snakes; i++) {
+        Snake* bot = &env->snakes[i];
+        if (bot->alive) {
+            bot_think(env, bot);
+        } else if (--bot->respawn <= 0) {
+            spawn_snake(env, bot);
+        }
+    }
+
+    for (int i = 0; i < env->num_snakes; i++) {
+        Snake* s = &env->snakes[i];
+        if (s->alive) {
+            move_snake(env, s);
+            eat_pellets(env, s);
+        }
+    }
+    deaths(env);
+    if (env->agents[0].terminals[0] == 0.0f) {
+        env->life_return += env->agents[0].rewards[0];
+    }
+    compute_observations(env);
+}
+
+// Hold Left Shift to take over: A/D or arrows steer, Space/W boosts.
+static void human_controls(Slither* env) {
+    if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) {
+        env->agents[0].actions[0] = 1;
+    } else if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) {
+        env->agents[0].actions[0] = 2;
+    } else {
+        env->agents[0].actions[0] = 0;
+    }
+    env->agents[0].actions[1] =
+        (IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_W) ||
+         IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ? 1 : 0;
+}
+
+void puf_render(Slither* env) {
+    if (env->client == NULL) {
+        env->client = (Client*)calloc(1, sizeof(Client));
+    }
+    if (IsWindowReady() && IsKeyDown(KEY_ESCAPE)) {
+        exit(0);
+    }
+    if (IsWindowReady() && IsKeyDown(KEY_LEFT_SHIFT)) {
+        human_controls(env);
+    }
+
+    Snake* self = &env->snakes[0];
+    env->client->camera.target = (Vector2){self->x, self->y};
+    env->client->camera.offset = (Vector2){640, 360};
+    env->client->camera.zoom = 0.5f;
+
+    BeginDrawing();
+    ClearBackground(PUFF_BACKGROUND);
+    BeginMode2D(env->client->camera);
+
+    float w = env->world;
+    DrawRectangleLinesEx((Rectangle){0, 0, w, w}, 8.0f, PUFF_RED);
+    for (float g = 0; g <= w; g += 250.0f) {
+        DrawLineEx((Vector2){g, 0}, (Vector2){g, w}, 1.0f, (Color){20, 45, 45, 255});
+        DrawLineEx((Vector2){0, g}, (Vector2){w, g}, 1.0f, (Color){20, 45, 45, 255});
+    }
+
+    for (int i = 0; i < MAX_FOOD; i++) {
+        Pellet* p = &env->food[i];
+        if (!p->active) continue;
+        if (p->mass > 1.0f) {
+            // Death loot: big glowing gold beacon, visible across the screen.
+            DrawCircleV((Vector2){p->x, p->y}, 16.0f,
+                (Color){255, 210, 60, 70});
+            DrawCircleV((Vector2){p->x, p->y}, 10.0f,
+                (Color){255, 230, 110, 255});
+        } else {
+            DrawCircleV((Vector2){p->x, p->y}, PELLET_RADIUS + 2.0f,
+                (Color){70, 255, 130, 255});
+        }
+    }
+
+    for (int i = env->num_snakes - 1; i >= 0; i--) {
+        Snake* s = &env->snakes[i];
+        if (!s->alive) continue;
+        Color body = i == 0 ? PUFF_CYAN
+            : (Color){200 + (i * 9) % 55, 90 + (i * 31) % 80, 60 + (i * 57) % 60, 255};
+        float r = snake_radius(s);
+        for (int j = s->num_segments - 1; j >= 1; j--) {
+            DrawCircleV((Vector2){s->seg_x[j], s->seg_y[j]}, r, body);
+        }
+        Color head = i == 0 ? PUFF_WHITE : body;
+        DrawCircleV((Vector2){s->x, s->y}, r + 1.0f, head);
+    }
+    EndMode2D();
+
+    char hud[96];
+    snprintf(hud, sizeof(hud), "length %d  ticks %d  boost [Shift+A/D + Space]",
+        self->num_segments, env->life_ticks);
+    DrawText(hud, 20, 20, 22, PUFF_WHITE);
+    EndDrawing();
+    puf_web_vsync();
+}
+
+void puf_close(Slither* env) {
+    if (env->client != NULL) {
+        CloseWindow();
+        free(env->client);
+        env->client = NULL;
+    }
+}
+
+void puf_init(Env* env, Dict* kwargs) {
+    Slither* e = (Slither*)env;
+    e->num_agents = 1;
+    DictItem* rod = dict_find(kwargs, "reset_on_death");
+    e->reset_on_death = rod ? (int)rod->value : 1;
+    e->num_bots = (int)dict_get(kwargs, "num_bots");
+    if (e->num_bots < 0) e->num_bots = 0;
+    if (e->num_bots > MAX_BOTS) e->num_bots = MAX_BOTS;
+    e->num_food = (int)dict_get(kwargs, "num_food");
+    if (e->num_food <= 0) {
+        e->num_food = 512;
+    }
+    if (e->num_food > MAX_FOOD) e->num_food = MAX_FOOD;
+    e->world = (float)dict_get(kwargs, "world_size");
+    if (e->world < 500.0f) e->world = 4000.0f;
+    e->client = NULL;
+    e->agents[0].policy = 0;
+    e->agents[0].action_mask = NULL;
+}
+
+void puf_log(Log* log, Dict* out) {
+    dict_set(out, "perf", log->perf);
+    dict_set(out, "score", log->score);
+    dict_set(out, "episode_return", log->episode_return);
+    dict_set(out, "episode_length", log->episode_length);
+    dict_set(out, "kills", log->kills);
+    dict_set(out, "n", log->n);
+}
