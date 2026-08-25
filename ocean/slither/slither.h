@@ -23,9 +23,10 @@ typedef float obs_t;
 #define SNAKE_OBS 8
 #define OBS_SIZE (2 * FOOD_OBS + 2 * SNAKE_OBS + 7)
 
+#define MAX_AGENTS 8
 #define MAX_BOTS 23
-#define MAX_SNAKES (MAX_BOTS + 1)
-#define MAX_FOOD 2048
+#define MAX_SNAKES (MAX_BOTS + MAX_AGENTS)
+#define MAX_FOOD 1024
 #define MAX_SEGMENTS 220
 #define BASE_SEGMENTS 10
 #define MIN_BOOST_SEGMENTS (BASE_SEGMENTS + 3)
@@ -70,6 +71,8 @@ typedef struct {
     int respawn;
     int pellets;           // eaten this life
     int kills;             // kills this life
+    int life_ticks;        // ticks alive this life
+    float life_return;     // reward accumulated this life
     float seg_x[MAX_SEGMENTS];
     float seg_y[MAX_SEGMENTS];
     float wander;          // bot: heading offset target
@@ -85,7 +88,7 @@ typedef struct {
 struct Env {
     Log log;
     Client* client;
-    Agent agents[1];
+    Agent agents[MAX_AGENTS];
     Snake snakes[MAX_SNAKES];
     Pellet food[MAX_FOOD];
     int num_agents;
@@ -96,8 +99,6 @@ struct Env {
     int num_food;
     float world;
     int tick;
-    int life_ticks;
-    float life_return;
     int reset_on_death;
     unsigned int rng;
 };
@@ -151,8 +152,9 @@ static void spawn_snake(Slither* env, Snake* s) {
     s->y = y;
     s->heading = rndf(env) * 2 * PI;
     // Food chain: bots spawn across sizes so hunts exist at every tier.
+    // Mirror agents all start identical for fair selfplay.
     int len = BASE_SEGMENTS;
-    if (s != &env->snakes[0]) {
+    if (s - env->snakes >= env->num_agents) {
         len = BASE_SEGMENTS + (int)(rndf(env) * 60.0f);
     }
     s->num_segments = len;
@@ -162,6 +164,8 @@ static void spawn_snake(Slither* env, Snake* s) {
     s->boosting = false;
     s->pellets = 0;
     s->kills = 0;
+    s->life_ticks = 0;
+    s->life_return = 0.0f;
     for (int i = 0; i < len; i++) {
         s->seg_x[i] = x - cosf(s->heading) * i * SEG_SPACING;
         s->seg_y[i] = y - sinf(s->heading) * i * SEG_SPACING;
@@ -169,7 +173,7 @@ static void spawn_snake(Slither* env, Snake* s) {
 }
 
 static void init_world(Slither* env) {
-    env->num_snakes = 1 + env->num_bots;
+    env->num_snakes = env->num_agents + env->num_bots;
     for (int i = 0; i < env->num_snakes; i++) {
         spawn_snake(env, &env->snakes[i]);
         env->snakes[i].wander = 0.0f;
@@ -194,8 +198,13 @@ static void rotate_into_frame(Slither* env, Snake* s, float x, float y,
 }
 
 static void compute_observations(Slither* env) {
-    Snake* self = &env->snakes[0];
-    obs_t* obs = env->agents[0].observations;
+    for (int a = 0; a < env->num_agents; a++) {
+    Snake* self = &env->snakes[a];
+    obs_t* obs = env->agents[a].observations;
+    if (!self->alive) {
+        memset(obs, 0, OBS_SIZE * sizeof(obs_t));
+        continue;
+    }
     int idx = 0;
 
     float fd[FOOD_OBS][2];
@@ -276,11 +285,11 @@ static void compute_observations(Slither* env) {
     obs[idx++] = (env->world - self->x) / VISION;
     obs[idx++] = self->y / VISION;
     obs[idx] = (env->world - self->y) / VISION;
+    }
 }
+
 void puf_reset(Slither* env) {
     init_world(env);
-    env->life_ticks = 0;
-    env->life_return = 0.0f;
     compute_observations(env);
 }
 
@@ -462,12 +471,12 @@ static void eat_pellets(Slither* env, Snake* s) {
         if (!p->active) continue;
         float dx = p->x - s->x, dy = p->y - s->y;
         if (dx * dx + dy * dy < EAT_DIST * EAT_DIST) {
-            p->active = false;
             s->grow += p->mass;
             s->pellets++;
             update_length(env, s);
-            if (s == &env->snakes[0]) {
-                env->agents[0].rewards[0] += EAT_REWARD * p->mass;
+            int a = (int)(s - env->snakes);
+            if (a < env->num_agents) {
+                env->agents[a].rewards[0] += EAT_REWARD * p->mass;
             }
             place_pellet(env, p);
         }
@@ -478,6 +487,7 @@ static void eat_pellets(Slither* env, Snake* s) {
 static void deaths(Slither* env) {
     int dead[MAX_SNAKES] = {0};
     int killer_of[MAX_SNAKES];
+    int reset_world = 0;
     for (int i = 0; i < env->num_snakes; i++) {
         killer_of[i] = -1;
         Snake* s = &env->snakes[i];
@@ -521,54 +531,64 @@ static void deaths(Slither* env) {
         if (killer >= 0) {
             env->snakes[killer].kills++;
         }
-        if (i == 0) {
-            Agent* a = &env->agents[0];
+        if (i < env->num_agents) {
+            Agent* a = &env->agents[i];
             a->rewards[0] += DEATH_REWARD;
             a->terminals[0] = 1.0f;
-            if (killer > 0) {
+            if (killer >= 0 && killer != i) {
                 a->rewards[0] += KILL_REWARD; // traded: died but got the kill
             }
             env->log.perf += s->pellets;
             env->log.score += s->num_segments;
-            env->log.episode_return += env->life_return + a->rewards[0];
-            env->log.episode_length += env->life_ticks;
+            env->log.episode_return += s->life_return + a->rewards[0];
+            env->log.episode_length += s->life_ticks;
             env->log.kills += s->kills;
             env->log.n += 1;
-            env->life_ticks = 0;
-            env->life_return = 0.0f;
-            if (env->reset_on_death) {
+            if (env->num_agents == 1 && env->reset_on_death) {
                 // Fresh world per episode: bots respawn, loot cleared.
-                init_world(env);
+                reset_world = 1;
             } else {
-                spawn_snake(env, s);
+                s->respawn = 60;
             }
         } else {
-            if (killer == 0) {
-                env->agents[0].rewards[0] += KILL_REWARD; // bot hit our body
+            if (killer >= 0 && killer < env->num_agents) {
+                env->agents[killer].rewards[0] += KILL_REWARD;
             }
             s->respawn = 60;
         }
     }
+    if (reset_world) {
+        init_world(env);
+    }
 }
 
 void puf_step(Slither* env) {
-    env->agents[0].rewards[0] = 0.0f;
-    env->agents[0].terminals[0] = 0.0f;
+    for (int a = 0; a < env->num_agents; a++) {
+        env->agents[a].rewards[0] = 0.0f;
+        env->agents[a].terminals[0] = 0.0f;
+    }
     env->tick++;
-    env->life_ticks++;
 
-    Snake* self = &env->snakes[0];
-    if (self->alive) {
-        float act = env->agents[0].actions[0];
+    for (int a = 0; a < env->num_agents; a++) {
+        Snake* s = &env->snakes[a];
+        if (!s->alive) {
+            if (--s->respawn <= 0) {
+                spawn_snake(env, s);
+            }
+            continue;
+        }
+        s->life_ticks++;
+        float act = env->agents[a].actions[0];
         float turn = act < 0.5f ? 0.0f
             : (act < 1.5f ? -TURN_RATE : TURN_RATE);
-        self->heading = wrap_angle(self->heading + turn);
-        self->boosting = env->agents[0].actions[1] > 0.5f
-            && self->num_segments > MIN_BOOST_SEGMENTS;
+        s->heading = wrap_angle(s->heading + turn);
+        s->boosting = env->agents[a].actions[1] > 0.5f
+            && s->num_segments > MIN_BOOST_SEGMENTS;
     }
-    for (int i = 1; i < env->num_snakes; i++) {
+    for (int i = env->num_agents; i < env->num_snakes; i++) {
         Snake* bot = &env->snakes[i];
         if (bot->alive) {
+            bot->life_ticks++;
             bot_think(env, bot);
         } else if (--bot->respawn <= 0) {
             spawn_snake(env, bot);
@@ -583,8 +603,10 @@ void puf_step(Slither* env) {
         }
     }
     deaths(env);
-    if (env->agents[0].terminals[0] == 0.0f) {
-        env->life_return += env->agents[0].rewards[0];
+    for (int a = 0; a < env->num_agents; a++) {
+        if (env->agents[a].terminals[0] == 0.0f) {
+            env->snakes[a].life_return += env->agents[a].rewards[0];
+        }
     }
     compute_observations(env);
 }
@@ -648,7 +670,8 @@ void puf_render(Slither* env) {
     for (int i = env->num_snakes - 1; i >= 0; i--) {
         Snake* s = &env->snakes[i];
         if (!s->alive) continue;
-        Color body = i == 0 ? PUFF_CYAN
+        Color body = i < env->num_agents
+            ? (Color){0, 187, 187 - i * 22, 255}
             : (Color){200 + (i * 9) % 55, 90 + (i * 31) % 80, 60 + (i * 57) % 60, 255};
         float r = snake_radius(s);
         for (int j = s->num_segments - 1; j >= 1; j--) {
@@ -660,8 +683,8 @@ void puf_render(Slither* env) {
     EndMode2D();
 
     char hud[96];
-    snprintf(hud, sizeof(hud), "length %d  ticks %d  boost [Shift+A/D + Space]",
-        self->num_segments, env->life_ticks);
+    snprintf(hud, sizeof(hud), "length %d  ticks %d  agents %d  boost [Shift+A/D + Space]",
+        self->num_segments, self->life_ticks, env->num_agents);
     DrawText(hud, 20, 20, 22, PUFF_WHITE);
     EndDrawing();
     puf_web_vsync();
@@ -677,7 +700,10 @@ void puf_close(Slither* env) {
 
 void puf_init(Env* env, Dict* kwargs) {
     Slither* e = (Slither*)env;
-    e->num_agents = 1;
+    DictItem* na = dict_find(kwargs, "num_agents");
+    e->num_agents = na ? (int)na->value : 1;
+    if (e->num_agents < 1) e->num_agents = 1;
+    if (e->num_agents > MAX_AGENTS) e->num_agents = MAX_AGENTS;
     DictItem* rod = dict_find(kwargs, "reset_on_death");
     e->reset_on_death = rod ? (int)rod->value : 1;
     e->num_bots = (int)dict_get(kwargs, "num_bots");
@@ -691,8 +717,10 @@ void puf_init(Env* env, Dict* kwargs) {
     e->world = (float)dict_get(kwargs, "world_size");
     if (e->world < 500.0f) e->world = 4000.0f;
     e->client = NULL;
-    e->agents[0].policy = 0;
-    e->agents[0].action_mask = NULL;
+    for (int a = 0; a < e->num_agents; a++) {
+        e->agents[a].policy = 0;
+        e->agents[a].action_mask = NULL;
+    }
 }
 
 void puf_log(Log* log, Dict* out) {
