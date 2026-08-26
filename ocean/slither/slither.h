@@ -27,7 +27,7 @@ typedef float obs_t;
 #define MAX_BOTS 23
 #define MAX_SNAKES (MAX_BOTS + MAX_AGENTS)
 #define MAX_FOOD 1024
-#define SEG_GRID_DIM 32
+#define SEG_GRID_DIM 16
 #define SEG_GRID_CELLS (SEG_GRID_DIM * SEG_GRID_DIM)
 #define MAX_SEGMENTS 220
 #define BASE_SEGMENTS 10
