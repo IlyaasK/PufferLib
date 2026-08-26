@@ -23,10 +23,12 @@ typedef float obs_t;
 #define SNAKE_OBS 8
 #define OBS_SIZE (2 * FOOD_OBS + 2 * SNAKE_OBS + 7)
 
-#define MAX_AGENTS 8
+#define MAX_AGENTS 16
 #define MAX_BOTS 23
 #define MAX_SNAKES (MAX_BOTS + MAX_AGENTS)
 #define MAX_FOOD 1024
+#define SEG_GRID_DIM 32
+#define SEG_GRID_CELLS (SEG_GRID_DIM * SEG_GRID_DIM)
 #define MAX_SEGMENTS 220
 #define BASE_SEGMENTS 10
 #define MIN_BOOST_SEGMENTS (BASE_SEGMENTS + 3)
@@ -84,13 +86,17 @@ typedef struct {
     float mass;            // 1 = ambient, 2 = death loot (drawn glowing)
     bool active;
 } Pellet;
-
 struct Env {
     Log log;
     Client* client;
     Agent agents[MAX_AGENTS];
     Snake snakes[MAX_SNAKES];
     Pellet food[MAX_FOOD];
+    int active_idx[MAX_FOOD];   // indices of active pellets, swap-remove
+    int n_active;
+    int seg_head[SEG_GRID_CELLS];      // per-cell linked list of segments
+    int seg_next[MAX_SNAKES * MAX_SEGMENTS];
+    int seg_meta[MAX_SNAKES * MAX_SEGMENTS]; // owner * MAX_SEGMENTS + j
     int num_agents;
     int num_bots;
     int tag;
@@ -123,11 +129,17 @@ static float snake_reach(Snake* s) {
     return s->num_segments * SEG_SPACING + 64.0f;
 }
 
-static void place_pellet(Slither* env, Pellet* p) {
+static void pellet_position(Slither* env, Pellet* p) {
     p->x = 32.0f + rndf(env) * (env->world - 64.0f);
     p->y = 32.0f + rndf(env) * (env->world - 64.0f);
     p->mass = 1.0f;
+}
+
+// Fresh activation of an inactive slot: caller appends the active index.
+static void place_pellet(Slither* env, Pellet* p) {
+    pellet_position(env, p);
     p->active = true;
+    env->active_idx[env->n_active++] = (int)(p - env->food);
 }
 
 // Spawn clear of other snakes' bodies so respawns are not instant deaths.
@@ -180,6 +192,7 @@ static void init_world(Slither* env) {
         env->snakes[i].wander_ticks = 0;
         env->snakes[i].respawn = 0;
     }
+    env->n_active = 0;
     for (int i = 0; i < MAX_FOOD; i++) {
         env->food[i].active = false;
     }
@@ -210,9 +223,8 @@ static void compute_observations(Slither* env) {
     float fd[FOOD_OBS][2];
     float fd_dist[FOOD_OBS];
     for (int k = 0; k < FOOD_OBS; k++) fd_dist[k] = 1e30f;
-    for (int i = 0; i < MAX_FOOD; i++) {
-        Pellet* p = &env->food[i];
-        if (!p->active) continue;
+    for (int k = 0; k < env->n_active; k++) {
+        Pellet* p = &env->food[env->active_idx[k]];
         float d2 = (p->x - self->x) * (p->x - self->x)
             + (p->y - self->y) * (p->y - self->y);
         for (int k = 0; k < FOOD_OBS; k++) {
@@ -238,19 +250,27 @@ static void compute_observations(Slither* env) {
             idx += 2;
         }
     }
-
-    // Foreign body points: heads included as their seg 0.
     float sd[SNAKE_OBS][2];
     float sd_dist[SNAKE_OBS];
     for (int k = 0; k < SNAKE_OBS; k++) sd_dist[k] = 1e30f;
-    for (int i = 0; i < env->num_snakes; i++) {
-        Snake* o = &env->snakes[i];
-        if (o == self || !o->alive) continue;
-        float reach = snake_reach(o);
-        float hx = o->x - self->x, hy = o->y - self->y;
-        if (hx * hx + hy * hy > (reach + VISION) * (reach + VISION)) continue;
-        for (int j = 0; j < o->num_segments; j++) {
-            float px = o->seg_x[j], py = o->seg_y[j];
+    float cell = env->world / SEG_GRID_DIM;
+    int cx0 = (int)((self->x - VISION) / cell);
+    int cy0 = (int)((self->y - VISION) / cell);
+    int cx1 = (int)((self->x + VISION) / cell);
+    int cy1 = (int)((self->y + VISION) / cell);
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 >= SEG_GRID_DIM) cx1 = SEG_GRID_DIM - 1;
+    if (cy1 >= SEG_GRID_DIM) cy1 = SEG_GRID_DIM - 1;
+    for (int gy = cy0; gy <= cy1; gy++) {
+        for (int gx = cx0; gx <= cx1; gx++) {
+        for (int n = env->seg_head[gy * SEG_GRID_DIM + gx]; n != -1;
+                n = env->seg_next[n]) {
+            int owner = env->seg_meta[n] / MAX_SEGMENTS;
+            if (owner == a) continue;
+            int j = env->seg_meta[n] - owner * MAX_SEGMENTS;
+            float px = env->snakes[owner].seg_x[j];
+            float py = env->snakes[owner].seg_y[j];
             float d2 = (px - self->x) * (px - self->x)
                 + (py - self->y) * (py - self->y);
             for (int k = 0; k < SNAKE_OBS; k++) {
@@ -266,6 +286,7 @@ static void compute_observations(Slither* env) {
                     break;
                 }
             }
+        }
         }
     }
     for (int k = 0; k < SNAKE_OBS; k++) {
@@ -286,11 +307,6 @@ static void compute_observations(Slither* env) {
     obs[idx++] = self->y / VISION;
     obs[idx] = (env->world - self->y) / VISION;
     }
-}
-
-void puf_reset(Slither* env) {
-    init_world(env);
-    compute_observations(env);
 }
 
 // Steer toward desired heading at TURN_RATE; returns chosen turn in [-1, 1].
@@ -348,9 +364,8 @@ static void bot_think(Slither* env, Snake* bot) {
     } else {
         Pellet* target = NULL;
         float best = 1e30f;
-        for (int i = 0; i < MAX_FOOD; i++) {
-            Pellet* p = &env->food[i];
-            if (!p->active) continue;
+        for (int k = 0; k < env->n_active; k++) {
+            Pellet* p = &env->food[env->active_idx[k]];
             float dx = p->x - bot->x, dy = p->y - bot->y;
             float d2 = dx * dx + dy * dy;
             if (d2 < best && d2 < 800.0f * 800.0f) {
@@ -397,15 +412,15 @@ static void bot_think(Slither* env, Snake* bot) {
     bot->boosting = boost && bot->num_segments > MIN_BOOST_SEGMENTS;
     steer(bot, desired);
 }
-
 static void drop_pellet_at(Slither* env, float x, float y, float mass) {
-    for (int f = 0; f < MAX_FOOD; f++) {
+    for (int f = env->num_food; f < MAX_FOOD; f++) {
         Pellet* p = &env->food[f];
         if (!p->active) {
             p->x = x;
             p->y = y;
             p->mass = mass;
             p->active = true;
+            env->active_idx[env->n_active++] = f;
             return;
         }
     }
@@ -466,24 +481,94 @@ static void move_snake(Slither* env, Snake* s) {
 }
 
 static void eat_pellets(Slither* env, Snake* s) {
-    for (int i = 0; i < MAX_FOOD; i++) {
-        Pellet* p = &env->food[i];
-        if (!p->active) continue;
+    for (int k = 0; k < env->n_active; k++) {
+        Pellet* p = &env->food[env->active_idx[k]];
         float dx = p->x - s->x, dy = p->y - s->y;
-        if (dx * dx + dy * dy < EAT_DIST * EAT_DIST) {
-            s->grow += p->mass;
-            s->pellets++;
-            update_length(env, s);
-            int a = (int)(s - env->snakes);
-            if (a < env->num_agents) {
-                env->agents[a].rewards[0] += EAT_REWARD * p->mass;
-            }
-            place_pellet(env, p);
+        if (dx * dx + dy * dy >= EAT_DIST * EAT_DIST) continue;
+        s->grow += p->mass;
+        s->pellets++;
+        update_length(env, s);
+        int a = (int)(s - env->snakes);
+        if (a < env->num_agents) {
+            env->agents[a].rewards[0] += EAT_REWARD * p->mass;
+        }
+        if (p - env->food < env->num_food) {
+            // Ambient: fixed population — respawn in place, stays listed.
+            pellet_position(env, p);
+        } else {
+            // Loot: transient, swap-remove from the active list.
+            p->active = false;
+            env->n_active--;
+            env->active_idx[k] = env->active_idx[env->n_active];
+            k--;
         }
     }
 }
 
-// Kill pass: mark first (simultaneous head-ons trade), resolve after.
+
+// Per-tick uniform grid over body segments. Rebuilt after movement; queries
+// (collisions, observations) walk cells instead of scanning every snake.
+static void seg_grid_build(Slither* env) {
+    float cell = env->world / SEG_GRID_DIM;
+    for (int i = 0; i < SEG_GRID_CELLS; i++) {
+        env->seg_head[i] = -1;
+    }
+    int n = 0;
+    for (int i = 0; i < env->num_snakes; i++) {
+        Snake* s = &env->snakes[i];
+        if (!s->alive) continue;
+        for (int j = 0; j < s->num_segments; j++) {
+            int cx = (int)(s->seg_x[j] / cell);
+            int cy = (int)(s->seg_y[j] / cell);
+            if (cx < 0) cx = 0;
+            if (cy < 0) cy = 0;
+            if (cx >= SEG_GRID_DIM) cx = SEG_GRID_DIM - 1;
+            if (cy >= SEG_GRID_DIM) cy = SEG_GRID_DIM - 1;
+            int c = cy * SEG_GRID_DIM + cx;
+            env->seg_next[n] = env->seg_head[c];
+            env->seg_meta[n] = i * MAX_SEGMENTS + j;
+            env->seg_head[c] = n;
+            n++;
+        }
+    }
+}
+
+// Nearest foreign body segment to (x, y) within r, via the grid. Returns the
+// owning snake index or -1.
+static int seg_grid_hit(Slither* env, float x, float y, int self, float r) {
+    float cell = env->world / SEG_GRID_DIM;
+    int cx = (int)(x / cell);
+    int cy = (int)(y / cell);
+    if (cx < 0) cx = 0;
+    if (cy < 0) cy = 0;
+    if (cx >= SEG_GRID_DIM) cx = SEG_GRID_DIM - 1;
+    if (cy >= SEG_GRID_DIM) cy = SEG_GRID_DIM - 1;
+    for (int gy = cy - 1; gy <= cy + 1; gy++) {
+        for (int gx = cx - 1; gx <= cx + 1; gx++) {
+            if (gx < 0 || gy < 0 || gx >= SEG_GRID_DIM
+                    || gy >= SEG_GRID_DIM) continue;
+            for (int n = env->seg_head[gy * SEG_GRID_DIM + gx]; n != -1;
+                    n = env->seg_next[n]) {
+                int owner = env->seg_meta[n] / MAX_SEGMENTS;
+                if (owner == self) continue;
+                int j = env->seg_meta[n] - owner * MAX_SEGMENTS;
+                float dx = x - env->snakes[owner].seg_x[j];
+                float dy = y - env->snakes[owner].seg_y[j];
+                float rr = r + snake_radius(&env->snakes[owner]);
+                if (dx * dx + dy * dy < rr * rr) {
+                    return owner;
+                }
+            }
+        }
+    }
+    return -1;
+}
+void puf_reset(Slither* env) {
+    init_world(env);
+    seg_grid_build(env);
+    compute_observations(env);
+}
+
 static void deaths(Slither* env) {
     int dead[MAX_SNAKES] = {0};
     int killer_of[MAX_SNAKES];
@@ -501,25 +586,10 @@ static void deaths(Slither* env) {
     for (int i = 0; i < env->num_snakes; i++) {
         Snake* a = &env->snakes[i];
         if (!a->alive || dead[i]) continue;
-        for (int j = 0; j < env->num_snakes; j++) {
-            if (j == i) continue;
-            Snake* b = &env->snakes[j];
-            if (!b->alive) continue;
-            float hx = a->x - b->x, hy = a->y - b->y;
-            float reach_a = snake_reach(a), reach_b = snake_reach(b);
-            if (hx * hx + hy * hy > (reach_a + reach_b) * (reach_a + reach_b)) {
-                continue;
-            }
-            float hit = snake_radius(b) * snake_radius(b);
-            for (int k = 0; k < b->num_segments; k++) {
-                float dx = a->x - b->seg_x[k], dy = a->y - b->seg_y[k];
-                if (dx * dx + dy * dy < hit) {
-                    dead[i] = 1;
-                    killer_of[i] = j;
-                    break;
-                }
-            }
-            if (dead[i]) break;
+        int killer = seg_grid_hit(env, a->x, a->y, i, snake_radius(a));
+        if (killer >= 0) {
+            dead[i] = 1;
+            killer_of[i] = killer;
         }
     }
     for (int i = 0; i < env->num_snakes; i++) {
@@ -602,12 +672,14 @@ void puf_step(Slither* env) {
             eat_pellets(env, s);
         }
     }
+    seg_grid_build(env);
     deaths(env);
     for (int a = 0; a < env->num_agents; a++) {
         if (env->agents[a].terminals[0] == 0.0f) {
             env->snakes[a].life_return += env->agents[a].rewards[0];
         }
     }
+    seg_grid_build(env);
     compute_observations(env);
 }
 
@@ -652,9 +724,8 @@ void puf_render(Slither* env) {
         DrawLineEx((Vector2){0, g}, (Vector2){w, g}, 1.0f, (Color){20, 45, 45, 255});
     }
 
-    for (int i = 0; i < MAX_FOOD; i++) {
-        Pellet* p = &env->food[i];
-        if (!p->active) continue;
+    for (int k = 0; k < env->n_active; k++) {
+        Pellet* p = &env->food[env->active_idx[k]];
         if (p->mass > 1.0f) {
             // Death loot: big glowing gold beacon, visible across the screen.
             DrawCircleV((Vector2){p->x, p->y}, 16.0f,
