@@ -155,7 +155,11 @@ dmypy.json
 # ROMs
 *.gb
 
-checkpoints/
+ # Checkpoints are pushed (rewards/training artifacts), not excluded
+ checkpoints/*
+ !checkpoints/
+ !checkpoints/**/
+ !checkpoints/**/*.bin
 experiments/
 wandb/
 .neptune/
