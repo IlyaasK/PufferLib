@@ -22,6 +22,9 @@ typedef float obs_t;
 #define FOOD_OBS 6
 #define SNAKE_OBS 8
 #define OBS_SIZE (2 * FOOD_OBS + 2 * SNAKE_OBS + 7)
+#ifdef PLATFORM_WEB
+#define PUF_STEPS_PER_SEC 90
+#endif
 
 #define MAX_AGENTS 16
 #define MAX_BOTS 23
@@ -41,7 +44,10 @@ typedef float obs_t;
 #define VISION 600.0f
 #define EAT_REWARD 1.0f
 #define KILL_REWARD 8.0f
+#define KILL_PER_SEG 0.2f
 #define DEATH_REWARD -1.0f
+#define WALL_DEATH_REWARD -8.0f
+#define FOOD_RESPAWN_TICKS 60
 
 const Color PUFF_RED = (Color){187, 0, 0, 255};
 const Color PUFF_CYAN = (Color){0, 187, 187, 255};
@@ -85,6 +91,7 @@ typedef struct {
     float x, y;
     float mass;            // 1 = ambient, 2 = death loot (drawn glowing)
     bool active;
+    int respawn;           // ambient: ticks until refill
 } Pellet;
 struct Env {
     Log log;
@@ -107,6 +114,7 @@ struct Env {
     int tick;
     int reset_on_death;
     unsigned int rng;
+    int died_this_tick;
 };
 typedef Env Slither;
 
@@ -139,7 +147,20 @@ static void pellet_position(Slither* env, Pellet* p) {
 static void place_pellet(Slither* env, Pellet* p) {
     pellet_position(env, p);
     p->active = true;
+    p->respawn = 0;
     env->active_idx[env->n_active++] = (int)(p - env->food);
+}
+
+static void refill_ambient(Slither* env) {
+    for (int f = 0; f < env->num_food; f++) {
+        Pellet* p = &env->food[f];
+        if (p->active) continue;
+        if (p->respawn > 0) {
+            p->respawn--;
+            continue;
+        }
+        place_pellet(env, p);
+    }
 }
 
 // Spawn clear of other snakes' bodies so respawns are not instant deaths.
@@ -202,10 +223,9 @@ static void init_world(Slither* env) {
 }
 
 
-static void rotate_into_frame(Slither* env, Snake* s, float x, float y,
-        obs_t* obs) {
+static void rotate_into_frame(Snake* s, float x, float y, obs_t* obs,
+        float c, float sn) {
     float dx = x - s->x, dy = y - s->y;
-    float c = cosf(s->heading), sn = sinf(s->heading);
     obs[0] = (c * dx + sn * dy) / VISION;
     obs[1] = (-sn * dx + c * dy) / VISION;
 }
@@ -219,6 +239,7 @@ static void compute_observations(Slither* env) {
         continue;
     }
     int idx = 0;
+    float c = cosf(self->heading), sn = sinf(self->heading);
 
     float fd[FOOD_OBS][2];
     float fd_dist[FOOD_OBS];
@@ -246,7 +267,7 @@ static void compute_observations(Slither* env) {
             obs[idx++] = 0;
             obs[idx++] = 0;
         } else {
-            rotate_into_frame(env, self, fd[k][0], fd[k][1], &obs[idx]);
+            rotate_into_frame(self, fd[k][0], fd[k][1], &obs[idx], c, sn);
             idx += 2;
         }
     }
@@ -294,7 +315,7 @@ static void compute_observations(Slither* env) {
             obs[idx++] = 0;
             obs[idx++] = 0;
         } else {
-            rotate_into_frame(env, self, sd[k][0], sd[k][1], &obs[idx]);
+            rotate_into_frame(self, sd[k][0], sd[k][1], &obs[idx], c, sn);
             idx += 2;
         }
     }
@@ -467,8 +488,9 @@ static void move_snake(Slither* env, Snake* s) {
     for (int i = 1; i < s->num_segments; i++) {
         float dx = s->seg_x[i] - s->seg_x[i - 1];
         float dy = s->seg_y[i] - s->seg_y[i - 1];
-        float d = sqrtf(dx * dx + dy * dy);
-        if (d > SEG_SPACING) {
+        float d2 = dx * dx + dy * dy;
+        if (d2 > SEG_SPACING * SEG_SPACING) {
+            float d = sqrtf(d2);
             float k = (d - SEG_SPACING) / d;
             s->seg_x[i] -= dx * k;
             s->seg_y[i] -= dy * k;
@@ -493,10 +515,12 @@ static void eat_pellets(Slither* env, Snake* s) {
             env->agents[a].rewards[0] += EAT_REWARD * p->mass;
         }
         if (p - env->food < env->num_food) {
-            // Ambient: fixed population — respawn in place, stays listed.
-            pellet_position(env, p);
+            p->active = false;
+            p->respawn = FOOD_RESPAWN_TICKS;
+            env->n_active--;
+            env->active_idx[k] = env->active_idx[env->n_active];
+            k--;
         } else {
-            // Loot: transient, swap-remove from the active list.
             p->active = false;
             env->n_active--;
             env->active_idx[k] = env->active_idx[env->n_active];
@@ -592,22 +616,29 @@ static void deaths(Slither* env) {
             killer_of[i] = killer;
         }
     }
+    // Credit the killer first so a same-tick trade is on the death transition.
     for (int i = 0; i < env->num_snakes; i++) {
         if (!dead[i]) continue;
         Snake* s = &env->snakes[i];
+        env->died_this_tick = 1;
         s->alive = false;
         drop_body_pellets(env, s);
         int killer = killer_of[i];
         if (killer >= 0) {
             env->snakes[killer].kills++;
+            if (killer < env->num_agents && killer != i) {
+                env->agents[killer].rewards[0] += KILL_REWARD
+                    + KILL_PER_SEG * (float)env->snakes[killer].num_segments;
+            }
         }
+    }
+    for (int i = 0; i < env->num_snakes; i++) {
+        if (!dead[i]) continue;
+        Snake* s = &env->snakes[i];
         if (i < env->num_agents) {
             Agent* a = &env->agents[i];
-            a->rewards[0] += DEATH_REWARD;
+            a->rewards[0] += (killer_of[i] < 0) ? WALL_DEATH_REWARD : DEATH_REWARD;
             a->terminals[0] = 1.0f;
-            if (killer >= 0 && killer != i) {
-                a->rewards[0] += KILL_REWARD; // traded: died but got the kill
-            }
             env->log.perf += s->pellets;
             env->log.score += s->num_segments;
             env->log.episode_return += s->life_return + a->rewards[0];
@@ -615,15 +646,11 @@ static void deaths(Slither* env) {
             env->log.kills += s->kills;
             env->log.n += 1;
             if (env->num_agents == 1 && env->reset_on_death) {
-                // Fresh world per episode: bots respawn, loot cleared.
                 reset_world = 1;
             } else {
                 s->respawn = 60;
             }
         } else {
-            if (killer >= 0 && killer < env->num_agents) {
-                env->agents[killer].rewards[0] += KILL_REWARD;
-            }
             s->respawn = 60;
         }
     }
@@ -632,11 +659,62 @@ static void deaths(Slither* env) {
     }
 }
 
+// Desktop: A/D tank steer. Web: WASD/arrows as screen directions.
+static void human_controls(Slither* env) {
+#ifdef PLATFORM_WEB
+    Snake* s = &env->snakes[0];
+    env->agents[0].actions[0] = 0;
+    if (s->alive) {
+        int kx = 0, ky = 0;
+        int has_dir = 0;
+        float desired = 0.0f;
+        if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) kx -= 1;
+        if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) kx += 1;
+        if (IsKeyDown(KEY_W) || IsKeyDown(KEY_UP)) ky -= 1;
+        if (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN)) ky += 1;
+        if (kx != 0 || ky != 0) {
+            desired = atan2f((float)ky, (float)kx);
+            has_dir = 1;
+        } else if (env->client != NULL && IsWindowReady()
+                && GetTouchPointCount() > 0) {
+            Vector2 t = GetScreenToWorld2D(GetTouchPosition(0),
+                env->client->camera);
+            desired = atan2f(t.y - s->y, t.x - s->x);
+            has_dir = 1;
+        }
+        if (has_dir) {
+            float diff = wrap_angle(desired - s->heading);
+            if (diff < -0.35f * TURN_RATE) {
+                env->agents[0].actions[0] = 1;
+            } else if (diff > 0.35f * TURN_RATE) {
+                env->agents[0].actions[0] = 2;
+            }
+        }
+    }
+    env->agents[0].actions[1] =
+        (IsKeyDown(KEY_SPACE) || GetTouchPointCount() >= 2) ? 1 : 0;
+#else
+    if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) {
+        env->agents[0].actions[0] = 1;
+    } else if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) {
+        env->agents[0].actions[0] = 2;
+    } else {
+        env->agents[0].actions[0] = 0;
+    }
+    env->agents[0].actions[1] =
+        (IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_W) ||
+         IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ? 1 : 0;
+#endif
+}
+
 void puf_step(Slither* env) {
     for (int a = 0; a < env->num_agents; a++) {
         env->agents[a].rewards[0] = 0.0f;
         env->agents[a].terminals[0] = 0.0f;
     }
+#ifdef PLATFORM_WEB
+    human_controls(env);
+#endif
     env->tick++;
 
     for (int a = 0; a < env->num_agents; a++) {
@@ -672,46 +750,50 @@ void puf_step(Slither* env) {
             eat_pellets(env, s);
         }
     }
+    refill_ambient(env);
     seg_grid_build(env);
+    env->died_this_tick = 0;
     deaths(env);
     for (int a = 0; a < env->num_agents; a++) {
         if (env->agents[a].terminals[0] == 0.0f) {
             env->snakes[a].life_return += env->agents[a].rewards[0];
         }
     }
-    seg_grid_build(env);
-    compute_observations(env);
-}
-
-// Hold Left Shift to take over: A/D or arrows steer, Space/W boosts.
-static void human_controls(Slither* env) {
-    if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) {
-        env->agents[0].actions[0] = 1;
-    } else if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) {
-        env->agents[0].actions[0] = 2;
-    } else {
-        env->agents[0].actions[0] = 0;
+    if (env->died_this_tick) {
+        seg_grid_build(env);
     }
-    env->agents[0].actions[1] =
-        (IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_W) ||
-         IsMouseButtonDown(MOUSE_BUTTON_LEFT)) ? 1 : 0;
+    compute_observations(env);
 }
 
 void puf_render(Slither* env) {
     if (env->client == NULL) {
         env->client = (Client*)calloc(1, sizeof(Client));
     }
-    if (IsWindowReady() && IsKeyDown(KEY_ESCAPE)) {
+    if (!IsWindowReady()) {
+#ifdef PLATFORM_WEB
+        InitWindow(1920, 1080, "Slither — you vs 15 trained agents");
+#else
+        InitWindow(1280, 720, "Slither — you vs 15 trained agents");
+#endif
+        SetTargetFPS(60);
+    }
+#ifndef PLATFORM_WEB
+    if (IsKeyDown(KEY_ESCAPE)) {
         exit(0);
     }
-    if (IsWindowReady() && IsKeyDown(KEY_LEFT_SHIFT)) {
+    if (IsKeyDown(KEY_LEFT_SHIFT)) {
         human_controls(env);
     }
+#endif
 
+    int sw = GetScreenWidth();
+    int sh = GetScreenHeight();
     Snake* self = &env->snakes[0];
-    env->client->camera.target = (Vector2){self->x, self->y};
-    env->client->camera.offset = (Vector2){640, 360};
-    env->client->camera.zoom = 0.5f;
+    if (self->alive) {
+        env->client->camera.target = (Vector2){self->x, self->y};
+    }
+    env->client->camera.offset = (Vector2){(float)sw * 0.5f, (float)sh * 0.5f};
+    env->client->camera.zoom = fmaxf(0.55f, fminf((float)sw, (float)sh) / 1100.0f);
 
     BeginDrawing();
     ClearBackground(PUFF_BACKGROUND);
@@ -727,7 +809,6 @@ void puf_render(Slither* env) {
     for (int k = 0; k < env->n_active; k++) {
         Pellet* p = &env->food[env->active_idx[k]];
         if (p->mass > 1.0f) {
-            // Death loot: big glowing gold beacon, visible across the screen.
             DrawCircleV((Vector2){p->x, p->y}, 16.0f,
                 (Color){255, 210, 60, 70});
             DrawCircleV((Vector2){p->x, p->y}, 10.0f,
@@ -738,12 +819,19 @@ void puf_render(Slither* env) {
         }
     }
 
+
     for (int i = env->num_snakes - 1; i >= 0; i--) {
         Snake* s = &env->snakes[i];
         if (!s->alive) continue;
-        Color body = i < env->num_agents
-            ? (Color){0, 187, 187 - i * 22, 255}
-            : (Color){200 + (i * 9) % 55, 90 + (i * 31) % 80, 60 + (i * 57) % 60, 255};
+        Color body;
+        if (i == 0) {
+            body = PUFF_CYAN;
+        } else if (i < env->num_agents) {
+            body = (Color){200, 50 + (i * 13) % 80, 50, 255};
+        } else {
+            body = (Color){200 + (i * 9) % 55, 90 + (i * 31) % 80,
+                60 + (i * 57) % 60, 255};
+        }
         float r = snake_radius(s);
         for (int j = s->num_segments - 1; j >= 1; j--) {
             DrawCircleV((Vector2){s->seg_x[j], s->seg_y[j]}, r, body);
@@ -753,10 +841,18 @@ void puf_render(Slither* env) {
     }
     EndMode2D();
 
-    char hud[96];
-    snprintf(hud, sizeof(hud), "length %d  ticks %d  agents %d  boost [Shift+A/D + Space]",
-        self->num_segments, self->life_ticks, env->num_agents);
-    DrawText(hud, 20, 20, 22, PUFF_WHITE);
+    char hud[160];
+    if (!self->alive) {
+        snprintf(hud, sizeof(hud),
+            "YOU DIED   length %d   kills %d   respawning...",
+            self->num_segments, self->kills);
+    } else {
+        snprintf(hud, sizeof(hud),
+            "YOU  length %d   kills %d    WASD/arrows   space boosts",
+            self->num_segments, self->kills);
+    }
+    DrawText(hud, 20, 18, 22, PUFF_WHITE);
+    DrawText("cyan = you     red = trained agents", 20, 48, 18, PUFF_CYAN);
     EndDrawing();
     puf_web_vsync();
 }

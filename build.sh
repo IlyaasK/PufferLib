@@ -322,6 +322,10 @@ elif [ "$MODE" = "web" ]; then
     if [ -f "config/${ENV}_web.ini" ]; then
         PRELOAD+=(--preload-file "config/${ENV}_web.ini@config/${ENV}_web.ini")
     fi
+    WEB_SHELL="vendor/minshell.html"
+    if [ -f "ocean/$ENV/web_shell.html" ]; then
+        WEB_SHELL="ocean/$ENV/web_shell.html"
+    fi
     emcc \
         -o "build/web/$ENV/game.html" \
         src/puffercpu.c $EXTRA_SRC \
@@ -332,7 +336,7 @@ elif [ "$MODE" = "web" ]; then
         -sASSERTIONS=2 -gsource-map \
         -sUSE_GLFW=3 -sUSE_WEBGL2=1 -sASYNCIFY -sFILESYSTEM -sFORCE_FILESYSTEM=1 \
         --js-library vendor/puf_web_vsync.js \
-        --shell-file vendor/minshell.html \
+        --shell-file "$WEB_SHELL" \
         -sINITIAL_MEMORY=512MB -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=512KB \
         -DPLATFORM_WEB -DGRAPHICS_API_OPENGL_ES3 \
         -DPUFFERCPU_EVAL_MAIN \
